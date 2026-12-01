@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traderie: filter and sort by what sellers ask for
 // @namespace    traderie-ask-filters
-// @version      1.2.0
+// @version      1.2.1
 // @description  Adds asking-price search, per-unit rates, rune-value filtering, seller collapsing, duplicate removal and auto "Load More" to Traderie Diablo 2 Resurrected product pages, plus a summary of completed trades on the Recent Trades tab.
 // @match        https://traderie.com/diablo2resurrected/*
 // @run-at       document-idle
@@ -304,6 +304,8 @@
 .price-line[data-tdx-opt=best]{box-shadow:-3px 0 0 #2e9d5b;padding-left:4px}
 .price-line[data-tdx-opt=dim]{opacity:.4}
 .listing-row.tdx-member>*{box-shadow:inset 3px 0 0 rgba(128,128,128,.7)}
+/* 240px is the height assumed for a card that has never been drawn */
+.listing-row{content-visibility:auto;contain-intrinsic-size:auto 240px}
 .tdx-static tbody tr{cursor:default}
 .tdx-static tbody tr:hover{background:none}
 .tdx-static td.tdx-wrap{white-space:normal;min-width:180px}
