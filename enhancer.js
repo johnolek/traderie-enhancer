@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Traderie: filter and sort by what sellers ask for
 // @namespace    traderie-ask-filters
-// @version      1.2.1
-// @description  Adds asking-price search, per-unit rates, rune-value filtering, seller collapsing, duplicate removal and auto "Load More" to Traderie Diablo 2 Resurrected product pages, plus a summary of completed trades on the Recent Trades tab.
+// @version      1.3.0
+// @description  Adds asking-price search, per-unit rates, rune-value filtering, seller collapsing, duplicate removal and auto "Load More" to Traderie Diablo 2 Resurrected product pages, plus a summary of completed trades on the Recent Trades tab and rune-to-rune trade routes built from it.
 // @match        https://traderie.com/diablo2resurrected/*
 // @run-at       document-idle
 // @grant        none
@@ -31,6 +31,13 @@
   const AUTO_CLICK_DELAY = 1000;   // pause between automatic "Load More" clicks
   const AUTO_WAIT = 15000;         // how long to wait for a click to add trades
   const AUTO_MAX_CLICKS = 200;     // safety stop
+
+  const RUNE_STORE_KEY = 'tdx:runeRates:v1';
+  const RUNE_RATE_MAX_AGE = 3 * DAY;
+  // lowest to highest
+  const RUNES = ['El', 'Eld', 'Tir', 'Nef', 'Eth', 'Ith', 'Tal', 'Ral', 'Ort', 'Thul', 'Amn', 'Sol', 'Shael', 'Dol', 'Hel', 'Io', 'Lum',
+    'Ko', 'Fal', 'Lem', 'Pul', 'Um', 'Mal', 'Ist', 'Gul', 'Vex', 'Ohm', 'Lo', 'Sur', 'Ber', 'Jah', 'Cham', 'Zod'];
+  const RUNE_KEYS = RUNES.map((name) => name.toLowerCase());
 
   const DEFAULTS = {
     search: '',          // terms separated by | or , (any term may match)
@@ -311,6 +318,10 @@
 .tdx-static td.tdx-wrap{white-space:normal;min-width:180px}
 .tdx-recent .tdx-rates{margin-bottom:8px}
 .tdx-recent h4{margin:0 0 4px;font-size:13px;font-weight:700}
+.tdx-routes{margin-top:8px}
+.tdx-routes-note{margin-top:6px;font-size:12px}
+.tdx-routes-note:empty{display:none}
+.tdx-panel a{color:inherit;text-decoration:underline}
 `;
     document.head.append(h('style', { id: 'tdx-style', text: css }));
   }
@@ -684,6 +695,7 @@
     renderRates(pool);
     renderCount(stats);
     renderLoad(ctx, rows);
+    renderRoutes(panel);
   }
 
   // decide for each row whether "N x" is one bundle for the price or stock priced each
@@ -967,6 +979,10 @@
     });
     readAmounts(rows);
 
+    const rune = pageRune();
+    const rates = runeRates(rows, rune);
+    if (rune && rows.length) saveRuneRates(rune, rates);
+
     const h1 = document.querySelector('.product-name h1');
     pageUnit = h1 && norm(h1.textContent) ? shortName(h1.textContent) : '';
     if (!pageUnit && rows.length) {            // no page heading: use the most common traded name
@@ -1072,6 +1088,8 @@
       const perDay = inWindow.length / span;
       parts.push(`${inWindow.length} in the last ${label} (about ${perDay >= 10 ? Math.round(perDay) : fmt(perDay)} a day)`);
       parts.push(`${exact} paid with a single item, ${otherCount} either/or or multi-item`);
+      const saved = Object.keys(rates).length;
+      if (rune) parts.push(`Saved ${saved} rune rate${saved === 1 ? '' : 's'} for ${runeName(rune)}`);
     }
     ui.rCount.textContent = parts.join(' · ');
 
@@ -1084,6 +1102,154 @@
         : hasBtn ? `Loaded trades only go back ${oldest ? oldest.ageText.replace(/\s*ago$/, '') : 'a short way'} — press "Fetch trades" to load the full ${label}.`
           : `This is all the history Traderie shows for this item.`;
     ui.rNote.parentElement.classList.toggle('tdx-hide', !ui.rNote.textContent);
+    renderRoutes(recentPanel);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * Rune routes: what one rune turns into, directly or through one other rune
+   * ------------------------------------------------------------------ */
+  // "Ber Rune" -> "ber" ('' for anything that is not a rune)
+  function runeKey(name) {
+    const key = shortName(name).toLowerCase();
+    return / rune$/i.test(norm(name)) && RUNE_KEYS.includes(key) ? key : '';
+  }
+  const runeName = (key) => RUNES[RUNE_KEYS.indexOf(key)];
+  const pageRune = () => runeKey(pageSlug().replace(/-/g, ' '));
+  const recentHref = (key) => `/diablo2resurrected/product/${key}-rune/recent`;
+
+  // median completed price in each other rune, per one of this page's rune
+  function runeRates(rows, rune) {
+    const paid = new Map();
+    for (const row of rows) {
+      if (row.age == null || row.age >= RUNE_RATE_MAX_AGE) continue;
+      // an either/or trade does not show which option was paid
+      if (row.options.length !== 1) continue;
+      const option = row.options[0];
+      if (option.items.length !== 1) continue;
+      const key = runeKey(option.items[0].name);
+      if (!key || key === rune) continue;
+      if (!paid.has(key)) paid.set(key, []);
+      paid.get(key).push(option.qty / row.div);
+    }
+    const rates = {};
+    for (const [key, perUnit] of paid) {
+      perUnit.sort((a, b) => a - b);
+      rates[key] = { perUnit: median(perUnit), trades: perUnit.length };
+    }
+    return rates;
+  }
+
+  function loadRuneRecords() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(RUNE_STORE_KEY) || '{}');
+      return saved && typeof saved === 'object' ? saved : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveRuneRates(rune, rates) {
+    const records = loadRuneRecords();
+    records[rune] = { savedAtMs: Date.now(), rates };
+    try { localStorage.setItem(RUNE_STORE_KEY, JSON.stringify(records)); } catch (e) { /* storage full or blocked */ }
+  }
+
+  const runeRecordAge = (record) => Date.now() - record.savedAtMs;
+
+  function freshRuneRecords(records) {
+    const fresh = {};
+    for (const key of Object.keys(records)) {
+      if (runeRecordAge(records[key]) <= RUNE_RATE_MAX_AGE) fresh[key] = records[key];
+    }
+    return fresh;
+  }
+
+  function staleRunes(records) {
+    return RUNE_KEYS.filter((key) => records[key] && runeRecordAge(records[key]) > RUNE_RATE_MAX_AGE);
+  }
+
+  // how many `to` runes one `from` rune trades for: { rate, trades }, or null when no page has the pair
+  function exchange(records, from, to) {
+    const sold = records[from] && records[from].rates[to];
+    const bought = records[to] && records[to].rates[from];
+    const fromPage = sold ? { rate: sold.perUnit, trades: sold.trades } : null;
+    const toPage = bought ? { rate: 1 / bought.perUnit, trades: bought.trades } : null;
+    if (!fromPage || !toPage) return fromPage || toPage;
+    return fromPage.trades >= toPage.trades ? fromPage : toPage;
+  }
+
+  // the rune to trade through that ends with the most `to`: { stop, first, total }, or null
+  function bestStop(records, from, to) {
+    let best = null;
+    for (const stop of RUNE_KEYS) {
+      if (stop === from || stop === to) continue;
+      const first = exchange(records, from, stop);
+      const second = exchange(records, stop, to);
+      if (!first || !second) continue;
+      const total = first.rate * second.rate;
+      if (!best || total > best.total) best = { stop, first, total };
+    }
+    return best;
+  }
+
+  function buildRoutes() {
+    ui.routesTitle = h('summary', {});
+    ui.routesBody = h('tbody', {});
+    ui.routesNote = h('div', { class: 'tdx-muted tdx-routes-note' });
+    ui.routes = h('details', { class: 'tdx-rates tdx-static tdx-routes', open: true }, ui.routesTitle,
+      h('div', { class: 'tdx-rates-scroll' }, h('table', {},
+        h('thead', {}, h('tr', {},
+          h('th', { text: 'End with' }),
+          h('th', { text: 'Direct', title: 'Median completed trade, and how many trades it comes from' }),
+          h('th', { text: 'Best route', title: 'Trading through one other rune, shown when it beats the direct trade' }),
+          h('th', { class: 'tdx-num', text: 'Gain', title: 'What the best route adds over the direct trade' }))),
+        ui.routesBody)),
+      ui.routesNote);
+  }
+
+  function routeRow(records, from, to) {
+    const direct = exchange(records, from, to);
+    const route = bestStop(records, from, to);
+    if (!direct && !route) return null;
+    const better = !!route && (!direct || route.total > direct.rate + 1e-9);
+    const gain = better && direct ? route.total - direct.rate : 0;
+    const routeText = better
+      ? `${runeName(from)} → ${compactRate(route.first.rate)} ${runeName(route.stop)} → ${compactRate(route.total)} ${runeName(to)}`
+      : '–';
+    return h('tr', {},
+      h('td', { text: runeName(to) }),
+      h('td', { text: direct ? `${compactRate(direct.rate)} · ${direct.trades} trade${direct.trades === 1 ? '' : 's'}` : '–' }),
+      h('td', { text: routeText }),
+      h('td', { class: 'tdx-num', text: gain > 0 ? `+${fmt(gain)}` : '–' }));
+  }
+
+  function renderRoutes(host) {
+    if (!ui.routes) buildRoutes();
+    const from = pageRune();
+    if (!from) { ui.routes.remove(); return; }
+    if (ui.routes.parentElement !== host) host.append(ui.routes);
+
+    const records = loadRuneRecords();
+    const fresh = freshRuneRecords(records);
+    const targets = RUNE_KEYS.filter((key) => key !== from).reverse();
+    const trs = targets.map((to) => routeRow(fresh, from, to)).filter(Boolean);
+    ui.routesTitle.textContent = `Rune routes from 1 ${runeName(from)}`;
+    ui.routesBody.replaceChildren(...trs);
+    if (!trs.length) {
+      ui.routesBody.replaceChildren(h('tr', {}, h('td', { colspan: '4' },
+        'No saved rates yet. Open a rune\'s ', h('a', { href: recentHref(from), text: 'Recent Trades' }), ' tab to save its rates.')));
+    }
+
+    const days = Math.round(RUNE_RATE_MAX_AGE / DAY);
+    const stale = staleRunes(records).map((key) => {
+      const age = Math.floor(runeRecordAge(records[key]) / DAY);
+      return h('a', { href: recentHref(key), text: `${runeName(key)} (${age} days old)` });
+    });
+    ui.routesNote.replaceChildren();
+    if (stale.length) {
+      ui.routesNote.append(`Rates older than ${days} days are left out. Open Recent Trades to refresh: `);
+      stale.forEach((link, i) => ui.routesNote.append(i ? ', ' : '', link));
+    }
   }
 
   /* ------------------------------------------------------------------ *
