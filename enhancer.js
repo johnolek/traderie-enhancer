@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Traderie: filter and sort by what sellers ask for
 // @namespace    traderie-ask-filters
-// @version      1.3.1
+// @version      1.3.2
 // @description  Adds asking-price search, per-unit rates, rune-value filtering, seller collapsing, duplicate removal and auto "Load More" to Traderie Diablo 2 Resurrected product pages, plus a summary of completed trades on the Recent Trades tab and rune-to-rune trade routes built from it.
 // @match        https://traderie.com/diablo2resurrected/*
 // @run-at       document-idle
@@ -52,6 +52,7 @@
     ratesOpen: true,
     amountModes: {},     // per product page: 'bundle' | 'each' (absent = auto)
     recentWindow: '3d',  // Recent Trades tab: how far back to fetch and summarise
+    recentSearch: '',    // Recent Trades tab: same syntax as search
   };
 
   // Product categories whose listings are single pieces of gear, so "5 x" means five in stock at
@@ -150,6 +151,10 @@
     if (!n) return NaN;
     return n % 2 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
   }
+
+  // "x jah | x ber" -> ['x jah', 'x ber']
+  const searchTerms = (text) => String(text).toLowerCase().split(/[|,]/).map(norm).filter(Boolean);
+  const optionMatches = (option, terms) => terms.some((term) => option.text.includes(term));
 
   const shortName = (name) => norm(name).replace(/\s+rune$/i, '') || name;
 
@@ -604,7 +609,7 @@
     pageUnit = h1 && norm(h1.textContent) ? shortName(h1.textContent) : '';
     unit = pageUnit || 'unit';
 
-    const terms = String(state.search).toLowerCase().split(/[|,]/).map(norm).filter(Boolean);
+    const terms = searchTerms(state.search);
     const hrvOn = state.hrv !== 'off';
     const hrvExact = hrvOn && state.hrv !== 'any' ? parseFloat(state.hrv) : null;
     const minReviews = parseInt(state.minReviews, 10) || 0;
@@ -640,7 +645,7 @@
       }
       pool.push(row);
       let cands = row.options;
-      if (terms.length) cands = cands.filter((o) => terms.some((t) => o.text.includes(t)));
+      if (terms.length) cands = cands.filter((o) => optionMatches(o, terms));
       if (hrvOn) {
         cands = cands.filter((o) => o.value > 0 && (hrvExact == null || Math.abs(o.value - hrvExact) < 1e-9));
       }
@@ -880,7 +885,23 @@
    * ------------------------------------------------------------------ */
   let recentPanel = null;
 
+  let recentSearchTimer = 0;
   function buildRecentPanel() {
+    ui.rSearch = h('input', {
+      type: 'text',
+      placeholder: 'Paid with… e.g. "x ist" — separate alternatives with |',
+      title: 'Keeps trades where one of the asked options contains this text. Use | or , between alternatives. The summary below still counts every trade.',
+      oninput: () => {
+        clearTimeout(recentSearchTimer);
+        recentSearchTimer = setTimeout(() => {
+          state.recentSearch = ui.rSearch.value;
+          saveState();
+          syncRecent(true);
+          apply(true);
+        }, 150);
+      },
+    });
+    ui.rClearSearch = h('button', { type: 'button', text: 'Clear text', onclick: () => setState({ recentSearch: '' }) });
     ui.rWindow = h('select', { onchange: () => setState({ recentWindow: ui.rWindow.value }) },
       AGES.map(([k, label]) => h('option', { value: k, text: label })));
     ui.rFetch = h('button', {
@@ -916,6 +937,7 @@
           title: 'Restore every option of this script to its default and forget the saved settings',
           onclick: resetAll,
         })),
+      h('div', { class: 'tdx-line' }, ui.rSearch, ui.rClearSearch),
       h('div', { class: 'tdx-line' },
         h('label', {}, 'Summarise the last', ui.rWindow),
         ui.rFetch, ui.rMore, ui.rStatus),
@@ -931,8 +953,10 @@
     syncRecent();
   }
 
-  function syncRecent() {
+  function syncRecent(keepSearch) {
     if (!recentPanel) return;
+    if (!keepSearch && ui.rSearch.value !== state.recentSearch) ui.rSearch.value = state.recentSearch;
+    ui.rClearSearch.disabled = !state.recentSearch;
     ui.rWindow.value = state.recentWindow;
     ui.rAmount.value = currentAmountMode();
     ui.rFetch.textContent = auto.running ? 'Stop' : 'Fetch trades';
@@ -977,6 +1001,13 @@
       rows.push(parseRow(el, i));
     });
     readAmounts(rows);
+
+    const terms = searchTerms(state.recentSearch);
+    for (const row of rows) {
+      const matches = !terms.length || row.options.some((option) => optionMatches(option, terms));
+      row.el.classList.toggle('tdx-hide', !matches);
+    }
+    const shown = rows.filter((row) => !row.el.classList.contains('tdx-hide')).length;
 
     const rune = pageRune();
     const rates = runeRates(rows, rune);
@@ -1082,6 +1113,7 @@
     // readouts
     const n = rows.length;
     const parts = [`${n} trade${n === 1 ? '' : 's'} loaded${oldest ? `, oldest ${oldest.ageText}` : ''}`];
+    if (terms.length) parts.unshift(`Showing ${shown} of ${n}`);
     if (n) {
       const span = Math.max(Math.min(windowMs, oldest ? oldest.age : windowMs), 6 * HOUR) / DAY;
       const perDay = inWindow.length / span;
